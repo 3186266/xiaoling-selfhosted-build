@@ -7,14 +7,14 @@ static NSString *const kAPIKeyKey = @"XLAPIKeyV2";
 static NSString *const kHeaderKey = @"XLAPIKeyHeaderV2";
 static NSString *const kBypassKey = @"XLBypassRewriteV2";
 static NSString *const kLegacyBypassKey = @"XLBypassRewrite";
-static NSString *const kBuildTag = @"v5-gw-7862";
+static NSString *const kBuildTag = @"v6-patch80";
 static NSString *const kOldHost = @"leapmotor.dreamforge.top";
 static NSString *const kLegalKey = @"legal.disclaimer.accepted.v1";
 static NSString *const kPromoKey = @"promotion.free50kWhChargeCard.handled";
 static NSString *const kGroupID = @"group.top.dreamforge.leapmotor.link";
 
 // 默认指向自建历史数据网关（地址与密钥仍可在 App 内右上角齿轮里修改）
-static NSString *const kDefaultServer = @"http://43.226.44.69:7862";
+static NSString *const kDefaultServer = @"http://43.226.44.69";
 static NSString *const kDefaultKey = @"OwHJ3IXjQlFrq74h8TPo";
 
 #pragma mark - Log
@@ -95,8 +95,8 @@ static NSString *XLNormalizeServer(NSString *raw) {
     NSString *s = XLTrim(raw ?: @"");
     while (s.length > 1 && [s hasSuffix:@"/"]) s = [s substringToIndex:s.length - 1];
     if (!s.length) return kDefaultServer;
-    // 旧版直连 7860 的配置一律迁移到网关 7862
-    if ([s rangeOfString:@":7860"].location != NSNotFound || [s rangeOfString:@":7861"].location != NSNotFound) {
+    // 旧版直连 7860 / 网关 7862 的配置一律迁移到 80 端口网关
+    if ([s rangeOfString:@":7860"].location != NSNotFound || [s rangeOfString:@":7861"].location != NSNotFound || [s rangeOfString:@":7862"].location != NSNotFound) {
         return kDefaultServer;
     }
     return s;
@@ -438,6 +438,7 @@ static UIViewController *XLPresenter(void) {
 @interface XLDiagVC : UIViewController
 @property (nonatomic, strong) UITextView *textView;
 @property (nonatomic, strong) UIButton *toggleButton;
+@property (nonatomic, strong) NSTimer *refreshTimer;
 @end
 
 @implementation XLDiagVC
@@ -505,6 +506,16 @@ static UIViewController *XLPresenter(void) {
     ]];
 
     [self refreshContent];
+    __weak XLDiagVC *weakSelf = self;
+    self.refreshTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+        [weakSelf refreshContent];
+    }];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    [self.refreshTimer invalidate];
+    self.refreshTimer = nil;
 }
 
 - (void)refreshContent {
