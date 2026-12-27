@@ -11,6 +11,10 @@ static NSString *const kLegalKey = @"legal.disclaimer.accepted.v1";
 static NSString *const kPromoKey = @"promotion.free50kWhChargeCard.handled";
 static NSString *const kGroupID = @"group.top.dreamforge.leapmotor.link";
 
+// 默认指向自建历史数据网关（地址与密钥仍可在 App 内右上角齿轮里修改）
+static NSString *const kDefaultServer = @"http://43.226.44.69:7862";
+static NSString *const kDefaultKey = @"OwHJ3IXjQlFrq74h8TPo";
+
 #pragma mark - Log
 
 static NSMutableArray<NSString *> *gLogLines = nil;
@@ -85,9 +89,20 @@ static NSString *XLTrim(NSString *s) {
     return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
-static NSURL *XLConfiguredServer(void) {
+static NSString *XLEffectiveServerString(void) {
     NSString *s = XLTrim([[NSUserDefaults standardUserDefaults] stringForKey:kServerKey] ?: @"");
-    if (!s.length) return nil;
+    if (!s.length) s = kDefaultServer;
+    return s;
+}
+
+static NSString *XLEffectiveKey(void) {
+    NSString *k = XLTrim([[NSUserDefaults standardUserDefaults] stringForKey:kAPIKeyKey] ?: @"");
+    if (!k.length) k = kDefaultKey;
+    return k;
+}
+
+static NSURL *XLConfiguredServer(void) {
+    NSString *s = XLEffectiveServerString();
     NSURL *u = [NSURL URLWithString:s];
     if (!u.scheme.length || !u.host.length) return nil;
     return u;
@@ -121,7 +136,7 @@ static NSURLRequest *XLRewriteRequest(NSURLRequest *request) {
     NSMutableURLRequest *m = [request mutableCopy];
     m.URL = newURL;
 
-    NSString *key = XLTrim([ud stringForKey:kAPIKeyKey] ?: @"");
+    NSString *key = XLEffectiveKey();
     if (key.length) {
         NSString *hname = XLTrim([ud stringForKey:kHeaderKey] ?: @"");
         if (!hname.length || [hname isEqualToString:@"X-API-Key"]) hname = @"X-Tracker-Secret";
@@ -224,6 +239,57 @@ static void XLSwizzle(Class cls, SEL origSel, SEL altSel) {
     Method alt = class_getInstanceMethod(cls, altSel);
     if (!orig || !alt) return;
     method_exchangeImplementations(orig, alt);
+}
+
+#pragma mark - 推广弹窗强制视为已处理
+
+static BOOL XLIsPromoKey(id key) {
+    if (![key isKindOfClass:[NSString class]]) return NO;
+    NSString *s = (NSString *)key;
+    return [s isEqualToString:kPromoKey]
+        || [s isEqualToString:@"charge.promotion.banner"]
+        || [s isEqualToString:@"charge.promotion.claim"];
+}
+
+// 充电页「免费领70度充电卡」属于原后端活动，自建服务端无法领取：三位一并强制为“已领取/已看过”。
+@interface NSUserDefaults (XLPromo)
+- (BOOL)xl_boolForKey:(NSString *)key;
+- (id)xl_objectForKey:(NSString *)key;
+- (NSString *)xl_stringForKey:(NSString *)key;
+- (NSInteger)xl_integerForKey:(NSString *)key;
+- (double)xl_doubleForKey:(NSString *)key;
+@end
+
+@implementation NSUserDefaults (XLPromo)
+- (BOOL)xl_boolForKey:(NSString *)key {
+    if (XLIsPromoKey(key)) return YES;
+    return [self xl_boolForKey:key];
+}
+- (id)xl_objectForKey:(NSString *)key {
+    if (XLIsPromoKey(key)) return @YES;
+    return [self xl_objectForKey:key];
+}
+- (NSString *)xl_stringForKey:(NSString *)key {
+    if (XLIsPromoKey(key)) return @"1";
+    return [self xl_stringForKey:key];
+}
+- (NSInteger)xl_integerForKey:(NSString *)key {
+    if (XLIsPromoKey(key)) return 1;
+    return [self xl_integerForKey:key];
+}
+- (double)xl_doubleForKey:(NSString *)key {
+    if (XLIsPromoKey(key)) return 1.0;
+    return [self xl_doubleForKey:key];
+}
+@end
+
+static void XLInstallPromoOverride(void) {
+    Class c = [NSUserDefaults class];
+    XLSwizzle(c, @selector(boolForKey:), @selector(xl_boolForKey:));
+    XLSwizzle(c, @selector(objectForKey:), @selector(xl_objectForKey:));
+    XLSwizzle(c, @selector(stringForKey:), @selector(xl_stringForKey:));
+    XLSwizzle(c, @selector(integerForKey:), @selector(xl_integerForKey:));
+    XLSwizzle(c, @selector(doubleForKey:), @selector(xl_doubleForKey:));
 }
 
 #pragma mark - UI
@@ -360,12 +426,12 @@ static UIViewController *XLPresenter(void) {
     BOOL bypass = [d boolForKey:kBypassKey];
     [self.toggleButton setTitle:(bypass ? @"当前：直连原服务器（暂停改写）— 点此恢复自建服务端" : @"当前：使用自建服务端 — 点此切换为直连原服务器") forState:UIControlStateNormal];
 
-    NSString *srv = [d stringForKey:kServerKey] ?: @"(未设置)";
-    NSString *key = [d stringForKey:kAPIKeyKey] ?: @"";
+    NSString *srv = XLEffectiveServerString();
+    NSString *key = XLEffectiveKey();
     NSString *hdr = [d stringForKey:kHeaderKey] ?: @"";
     NSMutableString *s = [NSMutableString string];
     [s appendFormat:@"服务地址: %@\n", srv];
-    [s appendFormat:@"请求头: %@  密钥: %@\n", hdr.length ? hdr : @"(默认 X-Tracker-Secret)", key.length ? [NSString stringWithFormat:@"已填写(%lu位)", (unsigned long)key.length] : @"未填写"];
+    [s appendFormat:@"请求头: %@  密钥: %@\n", hdr.length ? hdr : @"(默认 X-Tracker-Secret)", key.length ? [NSString stringWithFormat:@"已生效(%lu位)", (unsigned long)key.length] : @"未填写"];
     [s appendFormat:@"改写开关: %@\n", bypass ? @"直连原服务器(暂停改写)" : @"改写→自建服务端"];
     [s appendFormat:@"免责标记: %d  promo.handled: %d\n", [d boolForKey:kLegalKey], [d boolForKey:kPromoKey]];
     [s appendFormat:@"promo.banner: %@  promo.claim: %@\n", [d objectForKey:@"charge.promotion.banner"] ?: @"nil", [d objectForKey:@"charge.promotion.claim"] ?: @"nil"];
@@ -398,16 +464,6 @@ static UIViewController *XLPresenter(void) {
 
 static BOOL XLShowConfig(BOOL firstRun);
 
-static void XLAutoPromptTry(int tries) {
-    NSString *cur = [[NSUserDefaults standardUserDefaults] stringForKey:kServerKey];
-    if (cur.length) return;
-    if (!XLShowConfig(YES) && tries < 8) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            XLAutoPromptTry(tries + 1);
-        });
-    }
-}
-
 static void XLShowError(NSString *msg) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIViewController *p = XLPresenter();
@@ -434,11 +490,11 @@ static BOOL XLShowConfig(BOOL firstRun) {
 
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"小零助手 · 自建服务端"
-                                                                 message:(firstRun ? @"首次启动：请填写你自建轨迹服务端的地址与密钥。地址只填协议+域名[:端口]，例如 http://1.2.3.4:7860；密钥可留空。" : @"修改自建服务端地址与密钥，保存后立即对新请求生效。")
+                                                                 message:(firstRun ? @"首次启动：已预填默认的自建服务地址与密钥，直接点“保存”即可；也可改成你自己的地址。" : @"修改自建服务端地址与密钥，保存后立即对新请求生效。")
                                                           preferredStyle:UIAlertControllerStyleAlert];
     [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"服务地址，如 http://1.2.3.4:7860";
-        tf.text = [d stringForKey:kServerKey] ?: @"";
+        tf.placeholder = @"服务地址，如 http://1.2.3.4:7862";
+        tf.text = XLEffectiveServerString();
         tf.keyboardType = UIKeyboardTypeURL;
         tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
         tf.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -446,7 +502,7 @@ static BOOL XLShowConfig(BOOL firstRun) {
     }];
     [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"密钥（API_SECRET，可留空）";
-        tf.text = [d stringForKey:kAPIKeyKey] ?: @"";
+        tf.text = XLEffectiveKey();
         tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
         tf.autocorrectionType = UITextAutocorrectionTypeNo;
         tf.clearButtonMode = UITextFieldViewModeWhileEditing;
@@ -558,11 +614,13 @@ __attribute__((constructor)) static void XLInit(void) {
     XLForceAcceptDisclaimer();
     XLInstallSwizzles();
 
-    // 引导弹窗 / 充电页「免费领取充电卡」推广属于原后端活动，自建服务端无法领取，直接标记为已处理/已看，避免挡路。
+    // 充电页「免费领70度充电卡」推广属于原后端活动，自建服务端无法领取：
+    // 预置标记 + hook NSUserDefaults 让三个键恒为已处理，彻底不弹窗/不显示横幅。
     XLSetBoolEverywhere(kPromoKey);
     XLSetBoolEverywhere(@"charge.promotion.banner");
     XLSetBoolEverywhere(@"charge.promotion.claim");
-    XLLog(@"XLInit done server=%@ bypass=%@", [[NSUserDefaults standardUserDefaults] stringForKey:kServerKey] ?: @"(nil)", [[NSUserDefaults standardUserDefaults] boolForKey:kBypassKey] ? @"YES" : @"NO");
+    XLInstallPromoOverride();
+    XLLog(@"XLInit done server=%@ bypass=%@", XLEffectiveServerString(), [[NSUserDefaults standardUserDefaults] boolForKey:kBypassKey] ? @"YES" : @"NO");
 
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
@@ -570,27 +628,10 @@ __attribute__((constructor)) static void XLInit(void) {
                                                            queue:[NSOperationQueue mainQueue]
                                                       usingBlock:^(NSNotification *note) {
             XLSetupOverlay();
-            if (!gAutoPromptDone) {
-                NSString *srv = [[NSUserDefaults standardUserDefaults] stringForKey:kServerKey];
-                if (!srv.length) {
-                    gAutoPromptDone = YES;
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        XLAutoPromptTry(0);
-                    });
-                }
-            }
         }];
 
         if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) {
             XLSetupOverlay();
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (!gAutoPromptDone) {
-                    NSString *srv = [[NSUserDefaults standardUserDefaults] stringForKey:kServerKey];
-                    if (!srv.length && XLShowConfig(YES)) {
-                        gAutoPromptDone = YES;
-                    }
-                }
-            });
         }
     });
 }
