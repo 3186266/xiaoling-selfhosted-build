@@ -81,8 +81,23 @@ jobs:
           print('Info.plist updated')
           PY
           chmod +x "$APP/leapmotor"
+          python3 - <<'PY'
+          import re
+          d = open('Payload/leapmotor.app/leapmotor', 'rb').read()
+          m = re.search(rb'<\?xml.*?</plist>', d, re.S)
+          assert m, 'entitlements not found in original signature'
+          open('entitlements.plist', 'wb').write(m.group())
+          print('entitlements extracted:', len(m.group()), 'bytes')
+          PY
           ldid -S "$APP/Frameworks/libxiaolingcfg.dylib"
-          ldid -S "$APP/leapmotor"
+          ldid -S"$PWD/entitlements.plist" "$APP/leapmotor"
+          python3 - <<'PY'
+          import re
+          d = open('Payload/leapmotor.app/leapmotor', 'rb').read()
+          m = re.search(rb'<\?xml.*?</plist>', d, re.S)
+          assert m and b'group.top.dreamforge.leapmotor.link' in m.group(), 'entitlements missing after re-sign'
+          print('re-signed with entitlements ok')
+          PY
           zip -qry "../小零助手_1.0.0_自建服务端.ipa" Payload
           cd ..
           ls -la "小零助手_1.0.0_自建服务端.ipa"
