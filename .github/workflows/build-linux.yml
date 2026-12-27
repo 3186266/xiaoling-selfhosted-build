@@ -62,7 +62,7 @@ jobs:
           rm -rf srcpkg && mkdir srcpkg
           unzip -q src.zip -d srcpkg
           ls -la srcpkg
-          IPA="$(find srcpkg -maxdepth 2 -name '*.ipa' | head -1)"
+          IPA="$(find srcpkg -maxdepth 1 -name '*.ipa' | head -1)"
           test -n "$IPA"
           rm -rf work && mkdir work && cd work
           unzip -q "../$IPA"
