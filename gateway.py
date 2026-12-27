@@ -40,6 +40,9 @@ TRACKER_URL = os.environ.get("TRACKER_URL", "http://127.0.0.1:7860").rstrip("/")
 TRACKER_SECRET = os.environ.get("TRACKER_SECRET", "")
 LISTEN_HOST = os.environ.get("LISTEN_HOST", "0.0.0.0")
 LISTEN_PORT = int(os.environ.get("LISTEN_PORT", "7862"))
+LISTEN_PORTS = [int(x) for x in (os.environ.get("LISTEN_PORTS") or str(LISTEN_PORT)).replace(" ", "").split(",") if x]
+# App 二进制里被改写后的 API 基地址前缀（http://43.226.44.69/xl-gateway-1/api），进来后先剥掉它
+BUILD_PREFIXES = ("/xl-gateway-1", "/xl-gw-x")
 CLTC_KM = float(os.environ.get("TRACKER_CLTC_KM", "403"))
 BATTERY_KWH = float(os.environ.get("TRACKER_BATTERY_KWH", "41.3"))
 CACHE_TTL = float(os.environ.get("CACHE_TTL", "20"))
@@ -625,10 +628,16 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_body() if method in ("POST", "PUT", "PATCH") else b""
         ua = self.headers.get("User-Agent") or ""
         is_ios = ("CFNetwork" in ua) or ("Darwin" in ua) or ("leapmotor" in ua.lower() and "okhttp" not in ua.lower()) or ("iPhone" in ua) or ("iPad" in ua)
-        if path in ("/healthz", "/health", "/api/healthz"):
-            return self._send(200, {"status": "ok", "service": "xl-gateway", "version": 2, "upstream": TRACKER_URL})
+        if path.rstrip("/") in ("/healthz", "/health", "/api/healthz") or path.startswith("/xl-gateway-1/health"):
+            return self._send(200, {"status": "ok", "service": "xl-gateway", "version": 3, "upstream": TRACKER_URL, "ports": LISTEN_PORTS})
 
         p = path
+        for pre in BUILD_PREFIXES:
+            if p == pre or p.startswith(pre + "/"):
+                p = p[len(pre):] or "/"
+                break
+        # 兼容拼接产生的双斜杠
+        p = re.sub(r"/{2,}", "/", p)
         if p.startswith("/api/"):
             p = p[4:]
         elif p == "/api":
@@ -936,11 +945,23 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
-def main():
-    log("starting gateway v2 listen=%s:%d upstream=%s cltc=%s battery=%s" % (LISTEN_HOST, LISTEN_PORT, TRACKER_URL, CLTC_KM, BATTERY_KWH))
-    srv = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), Handler)
+def _serve_port(port):
+    srv = ThreadingHTTPServer((LISTEN_HOST, port), Handler)
     srv.daemon_threads = True
+    log("listening on %s:%d" % (LISTEN_HOST, port))
     srv.serve_forever()
+
+
+def main():
+    log("starting gateway v3 listen=%s:%s upstream=%s cltc=%s battery=%s" % (LISTEN_HOST, ",".join(str(x) for x in LISTEN_PORTS), TRACKER_URL, CLTC_KM, BATTERY_KWH))
+    threads = []
+    for i, port in enumerate(LISTEN_PORTS):
+        t = threading.Thread(target=_serve_port, args=(port,), name="listen-%d" % port)
+        t.daemon = True
+        t.start()
+        threads.append(t)
+    while True:
+        time.sleep(3600)
 
 
 if __name__ == "__main__":
