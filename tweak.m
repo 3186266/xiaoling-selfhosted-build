@@ -396,7 +396,17 @@ static UIViewController *XLPresenter(void) {
 
 @end
 
-static void XLShowConfig(BOOL firstRun);
+static BOOL XLShowConfig(BOOL firstRun);
+
+static void XLAutoPromptTry(int tries) {
+    NSString *cur = [[NSUserDefaults standardUserDefaults] stringForKey:kServerKey];
+    if (cur.length) return;
+    if (!XLShowConfig(YES) && tries < 8) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            XLAutoPromptTry(tries + 1);
+        });
+    }
+}
 
 static void XLShowError(NSString *msg) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -564,17 +574,9 @@ __attribute__((constructor)) static void XLInit(void) {
                 NSString *srv = [[NSUserDefaults standardUserDefaults] stringForKey:kServerKey];
                 if (!srv.length) {
                     gAutoPromptDone = YES;
-                    __block int tries = 0;
-                    __block void (^retry)(void);
-                    retry = ^{
-                        tries++;
-                        NSString *cur = [[NSUserDefaults standardUserDefaults] stringForKey:kServerKey];
-                        if (cur.length) return;
-                        if (!XLShowConfig(YES) && tries < 8) {
-                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), retry);
-                        }
-                    };
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), retry);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        XLAutoPromptTry(0);
+                    });
                 }
             }
         }];
