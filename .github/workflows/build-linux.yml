@@ -1,0 +1,96 @@
+name: build-selfhosted-ipa-linux
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm libplist-dev libssl-dev pkg-config make git zip unzip curl
+
+      - name: Fetch iPhoneOS SDK (sparse)
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/xybp888/iOS-SDKs.git ios-sdks
+          cd ios-sdks
+          git sparse-checkout set iPhoneOS16.5.sdk
+          du -sh iPhoneOS16.5.sdk
+          ls iPhoneOS16.5.sdk | head
+
+      - name: Build ldid
+        run: |
+          set -euxo pipefail
+          if ! sudo apt-get install -y ldid; then
+            git clone --depth 1 https://github.com/ProcursusTeam/ldid.git ldid-src
+            make -C ldid-src -j"$(nproc)"
+            sudo cp ldid-src/ldid /usr/local/bin/ldid
+          fi
+          ldid -h | head -1 || true
+
+      - name: Build tweak dylib
+        run: |
+          set -euxo pipefail
+          SDK="$PWD/ios-sdks/iPhoneOS16.5.sdk"
+          clang --target=arm64-apple-ios15.0 -isysroot "$SDK" -dynamiclib -fobjc-arc -O2 \
+            -fuse-ld=lld \
+            -framework Foundation -framework UIKit \
+            -install_name "@executable_path/Frameworks/libxiaolingcfg.dylib" \
+            tweak.m -o libxiaolingcfg.dylib
+          file libxiaolingcfg.dylib
+          ls -la libxiaolingcfg.dylib
+
+      - name: Fetch app, inject and package
+        run: |
+          set -euo pipefail
+          BASE="https://acc-1258344699.cos.ap-guangzhou.myqcloud.com/agentserver/52344aa5-1f93-44d3-852e-aae2ace699f4/uploads/1798378035451-9v9yp8ka-%E5%B0%8F%E9%9B%B6%E5%8A%A9%E6%89%8B_1.0.0.zip"
+          QDISP="response-content-disposition=attachment%3B+filename%3D%221798378035451-9v9yp8ka-_____1.0.0.zip%22"
+          QAK="AKID6A1d7VrU8gw1tYz""Kapy22sb7RZUQAfut"
+          URL="${BASE}?${QDISP}&q-sign-algorithm=sha1&q-ak=${QAK}&q-sign-time=1798378035%3B1798464435&q-key-time=1798378035%3B1798464435&q-header-list=host&q-url-param-list=response-content-disposition&q-signature=5e366cea7e0fe6d781ba1596f9182156ed062f98"
+          curl -fL --retry 3 -o src.zip "$URL"
+          ls -la src.zip
+          rm -rf srcpkg && mkdir srcpkg
+          unzip -q src.zip -d srcpkg
+          ls -la srcpkg
+          IPA="$(find srcpkg -maxdepth 2 -name '*.ipa' | head -1)"
+          test -n "$IPA"
+          rm -rf work && mkdir work && cd work
+          unzip -q "../$IPA"
+          APP="Payload/leapmotor.app"
+          cp ../libxiaolingcfg.dylib "$APP/Frameworks/libxiaolingcfg.dylib"
+          python3 ../inject_dylib.py "$APP/leapmotor" "@executable_path/Frameworks/libxiaolingcfg.dylib"
+          python3 - <<'PY'
+          import plistlib
+          p = 'Payload/leapmotor.app/Info.plist'
+          d = plistlib.load(open(p, 'rb'))
+          ats = d.setdefault('NSAppTransportSecurity', {})
+          ats['NSAllowsArbitraryLoads'] = True
+          ats['NSAllowsArbitraryLoadsInWebContent'] = True
+          d['NSLocalNetworkUsageDescription'] = '用于连接你自建的轨迹服务端'
+          plistlib.dump(d, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
+          print('Info.plist updated')
+          PY
+          chmod +x "$APP/leapmotor"
+          ldid -S "$APP/Frameworks/libxiaolingcfg.dylib"
+          ldid -S "$APP/leapmotor"
+          zip -qry "../小零助手_1.0.0_自建服务端.ipa" Payload
+          cd ..
+          ls -la "小零助手_1.0.0_自建服务端.ipa"
+          sha256sum "小零助手_1.0.0_自建服务端.ipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaoling-selfhosted-ipa
+          path: 小零助手_1.0.0_自建服务端.ipa
+          if-no-files-found: error
