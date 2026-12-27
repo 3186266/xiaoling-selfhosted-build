@@ -7,6 +7,19 @@ static NSString *const kAPIKeyKey = @"XLAPIKey";
 static NSString *const kHeaderKey = @"XLAPIKeyHeader";
 static NSString *const kOldHost = @"leapmotor.dreamforge.top";
 
+static NSString *const kLegalKey = @"legal.disclaimer.accepted.v1";
+
+static void XLForceAcceptDisclaimer(void) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setBool:YES forKey:kLegalKey];
+    [d synchronize];
+    NSUserDefaults *g = [[NSUserDefaults alloc] initWithSuiteName:@"group.top.dreamforge.leapmotor.link"];
+    if (g) {
+        [g setBool:YES forKey:kLegalKey];
+        [g synchronize];
+    }
+}
+
 static NSString *XLTrim(NSString *s) {
     return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
@@ -243,6 +256,7 @@ static void XLShowConfig(BOOL firstRun) {
         [d setObject:srv forKey:kServerKey];
         [d setObject:key forKey:kAPIKeyKey];
         [d setObject:hdr forKey:kHeaderKey];
+        [d setBool:YES forKey:kLegalKey];
         [d synchronize];
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:(firstRun ? @"稍后设置" : @"取消") style:UIAlertActionStyleCancel handler:nil]];
@@ -307,6 +321,7 @@ static void XLInstallSwizzles(void) {
 }
 
 __attribute__((constructor)) static void XLInit(void) {
+    XLForceAcceptDisclaimer();
     XLInstallSwizzles();
 
     dispatch_async(dispatch_get_main_queue(), ^{
