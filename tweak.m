@@ -172,6 +172,23 @@ static void XLSwizzle(Class cls, SEL origSel, SEL altSel) {
 }
 @end
 
+// 关键修复：
+// 只让根视图 hitTest 返回 nil 是不够的 —— UIView.hitTest 在子视图全部落空后会返回窗口自身，
+// 于是 UIWindow 成为命中的视图并把所有触摸吞掉，下面 App 自己的界面（SwiftUI 按钮、系统弹窗）全部点不动。
+// 因此必须在 UIWindow 层面把“落回窗口自身/根视图”的结果转成 nil，让事件穿透到下层窗口。
+@interface XLOverlayWindow : UIWindow
+@end
+
+@implementation XLOverlayWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *v = [super hitTest:point withEvent:event];
+    if (!v || v == self) return nil;
+    if (self.rootViewController && v == self.rootViewController.view) return nil;
+    if ([v isKindOfClass:[XLPassView class]]) return nil;
+    return v;
+}
+@end
+
 static UIWindow *gOverlayWindow = nil;
 static UIViewController *gOverlayRoot = nil;
 static BOOL gAutoPromptDone = NO;
@@ -200,7 +217,7 @@ static UIViewController *XLPresenter(void) {
     return vc;
 }
 
-static void XLShowConfig(BOOL firstRun);
+static BOOL XLShowConfig(BOOL firstRun);
 
 static void XLShowError(NSString *msg) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -212,9 +229,9 @@ static void XLShowError(NSString *msg) {
     });
 }
 
-static void XLShowConfig(BOOL firstRun) {
+static BOOL XLShowConfig(BOOL firstRun) {
     UIViewController *p = XLPresenter();
-    if (!p || p.presentedViewController) return;
+    if (!p || p.presentedViewController) return NO;
 
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"小零助手 · 自建服务端"
@@ -261,8 +278,8 @@ static void XLShowConfig(BOOL firstRun) {
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:(firstRun ? @"稍后设置" : @"取消") style:UIAlertActionStyleCancel handler:nil]];
 
-    p.modalPresentationStyle = UIModalPresentationFullScreen;
     [p presentViewController:ac animated:YES completion:nil];
+    return YES;
 }
 
 static void XLSetupOverlay(void) {
@@ -270,9 +287,10 @@ static void XLSetupOverlay(void) {
     UIWindowScene *scene = XLActiveWindowScene();
     if (!scene) return;
 
-    UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
+    XLOverlayWindow *w = [[XLOverlayWindow alloc] initWithWindowScene:scene];
     w.windowLevel = UIWindowLevelAlert + 5;
     w.backgroundColor = [UIColor clearColor];
+    w.userInteractionEnabled = YES;
 
     XLPassView *v = [[XLPassView alloc] initWithFrame:scene.coordinateSpace.bounds];
     v.backgroundColor = [UIColor clearColor];
@@ -324,6 +342,16 @@ __attribute__((constructor)) static void XLInit(void) {
     XLForceAcceptDisclaimer();
     XLInstallSwizzles();
 
+    // 引导页「小零助手福利」弹窗属于原后端活动，自建服务端无法领取，直接标记为已处理，避免首次进入被它拦住。
+    NSUserDefaults *sd = [NSUserDefaults standardUserDefaults];
+    [sd setBool:YES forKey:@"promotion.free50kWhChargeCard.handled"];
+    [sd synchronize];
+    NSUserDefaults *gd = [[NSUserDefaults alloc] initWithSuiteName:@"group.top.dreamforge.leapmotor.link"];
+    if (gd) {
+        [gd setBool:YES forKey:@"promotion.free50kWhChargeCard.handled"];
+        [gd synchronize];
+    }
+
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
                                                           object:nil
@@ -334,9 +362,17 @@ __attribute__((constructor)) static void XLInit(void) {
                 NSString *srv = [[NSUserDefaults standardUserDefaults] stringForKey:kServerKey];
                 if (!srv.length) {
                     gAutoPromptDone = YES;
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        XLShowConfig(YES);
-                    });
+                    __block int tries = 0;
+                    __block void (^retry)(void);
+                    retry = ^{
+                        tries++;
+                        NSString *cur = [[NSUserDefaults standardUserDefaults] stringForKey:kServerKey];
+                        if (cur.length) return;
+                        if (!XLShowConfig(YES) && tries < 8) {
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), retry);
+                        }
+                    };
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), retry);
                 }
             }
         }];
@@ -346,9 +382,8 @@ __attribute__((constructor)) static void XLInit(void) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (!gAutoPromptDone) {
                     NSString *srv = [[NSUserDefaults standardUserDefaults] stringForKey:kServerKey];
-                    if (!srv.length) {
+                    if (!srv.length && XLShowConfig(YES)) {
                         gAutoPromptDone = YES;
-                        XLShowConfig(YES);
                     }
                 }
             });
