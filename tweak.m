@@ -89,9 +89,19 @@ static NSString *XLTrim(NSString *s) {
     return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
+static NSString *XLNormalizeServer(NSString *raw) {
+    NSString *s = XLTrim(raw ?: @"");
+    while (s.length > 1 && [s hasSuffix:@"/"]) s = [s substringToIndex:s.length - 1];
+    // 旧版本里保存过的轨迹服务端直连地址 -> 自动迁移到网关地址
+    if ([s isEqualToString:@"http://43.226.44.69:7860"] || [s isEqualToString:@"43.226.44.69:7860"]) {
+        return kDefaultServer;
+    }
+    if (!s.length) return kDefaultServer;
+    return s;
+}
+
 static NSString *XLEffectiveServerString(void) {
-    NSString *s = XLTrim([[NSUserDefaults standardUserDefaults] stringForKey:kServerKey] ?: @"");
-    if (!s.length) s = kDefaultServer;
+    NSString *s = XLNormalizeServer([[NSUserDefaults standardUserDefaults] stringForKey:kServerKey]);
     return s;
 }
 
@@ -613,6 +623,18 @@ static void XLSetBoolEverywhere(NSString *key) {
 __attribute__((constructor)) static void XLInit(void) {
     XLForceAcceptDisclaimer();
     XLInstallSwizzles();
+
+    // 迁移旧版本保存的 7860 直连地址到网关地址（7862）
+    NSUserDefaults *ud0 = [NSUserDefaults standardUserDefaults];
+    NSString *storedSrv = [ud0 stringForKey:kServerKey];
+    if (storedSrv.length) {
+        NSString *norm = XLNormalizeServer(storedSrv);
+        if (![norm isEqualToString:storedSrv]) {
+            [ud0 setObject:norm forKey:kServerKey];
+            [ud0 synchronize];
+            XLLog(@"migrated server %@ -> %@", storedSrv, norm);
+        }
+    }
 
     // 充电页「免费领70度充电卡」推广属于原后端活动，自建服务端无法领取：
     // 预置标记 + hook NSUserDefaults 让三个键恒为已处理，彻底不弹窗/不显示横幅。
