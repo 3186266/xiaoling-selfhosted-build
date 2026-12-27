@@ -2,10 +2,12 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
-static NSString *const kServerKey = @"XLServerURL";
-static NSString *const kAPIKeyKey = @"XLAPIKey";
-static NSString *const kHeaderKey = @"XLAPIKeyHeader";
-static NSString *const kBypassKey = @"XLBypassRewrite";
+static NSString *const kServerKey = @"XLServerURLV2";
+static NSString *const kAPIKeyKey = @"XLAPIKeyV2";
+static NSString *const kHeaderKey = @"XLAPIKeyHeaderV2";
+static NSString *const kBypassKey = @"XLBypassRewriteV2";
+static NSString *const kLegacyBypassKey = @"XLBypassRewrite";
+static NSString *const kBuildTag = @"v5-gw-7862";
 static NSString *const kOldHost = @"leapmotor.dreamforge.top";
 static NSString *const kLegalKey = @"legal.disclaimer.accepted.v1";
 static NSString *const kPromoKey = @"promotion.free50kWhChargeCard.handled";
@@ -92,23 +94,33 @@ static NSString *XLTrim(NSString *s) {
 static NSString *XLNormalizeServer(NSString *raw) {
     NSString *s = XLTrim(raw ?: @"");
     while (s.length > 1 && [s hasSuffix:@"/"]) s = [s substringToIndex:s.length - 1];
-    // 旧版本里保存过的轨迹服务端直连地址 -> 自动迁移到网关地址
-    if ([s isEqualToString:@"http://43.226.44.69:7860"] || [s isEqualToString:@"43.226.44.69:7860"]) {
+    if (!s.length) return kDefaultServer;
+    // 旧版直连 7860 的配置一律迁移到网关 7862
+    if ([s rangeOfString:@":7860"].location != NSNotFound || [s rangeOfString:@":7861"].location != NSNotFound) {
         return kDefaultServer;
     }
-    if (!s.length) return kDefaultServer;
     return s;
 }
 
+// 只认 V2 键；旧版本留下的 7860/无效地址/直连开关全部忽略，确保升级后一定走网关。
 static NSString *XLEffectiveServerString(void) {
-    NSString *s = XLNormalizeServer([[NSUserDefaults standardUserDefaults] stringForKey:kServerKey]);
-    return s;
+    return XLNormalizeServer([[NSUserDefaults standardUserDefaults] stringForKey:kServerKey]);
 }
 
 static NSString *XLEffectiveKey(void) {
     NSString *k = XLTrim([[NSUserDefaults standardUserDefaults] stringForKey:kAPIKeyKey] ?: @"");
     if (!k.length) k = kDefaultKey;
     return k;
+}
+
+static NSString *XLEffectiveHeaderName(void) {
+    NSString *h = XLTrim([[NSUserDefaults standardUserDefaults] stringForKey:kHeaderKey] ?: @"");
+    if (!h.length || [h isEqualToString:@"X-API-Key"]) h = @"X-Tracker-Secret";
+    return h;
+}
+
+static BOOL XLIsBypass(void) {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kBypassKey];
 }
 
 static NSURL *XLConfiguredServer(void) {
@@ -120,8 +132,7 @@ static NSURL *XLConfiguredServer(void) {
 
 static NSURLRequest *XLRewriteRequest(NSURLRequest *request) {
     if (!request) return request;
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    if ([ud boolForKey:kBypassKey]) return request;
+    if (XLIsBypass()) return request;
     NSURL *url = request.URL;
     if (![url.host.lowercaseString isEqualToString:kOldHost]) return request;
     NSURL *server = XLConfiguredServer();
@@ -148,9 +159,7 @@ static NSURLRequest *XLRewriteRequest(NSURLRequest *request) {
 
     NSString *key = XLEffectiveKey();
     if (key.length) {
-        NSString *hname = XLTrim([ud stringForKey:kHeaderKey] ?: @"");
-        if (!hname.length || [hname isEqualToString:@"X-API-Key"]) hname = @"X-Tracker-Secret";
-        [m setValue:key forHTTPHeaderField:hname];
+        [m setValue:key forHTTPHeaderField:XLEffectiveHeaderName()];
     }
     return m;
 }
@@ -167,8 +176,13 @@ static XLRespBlock XLWrapCompletion(NSURLRequest *r, XLRespBlock cb) {
     } copy];
 }
 
+static int gReqTotal = 0;
+static int gReqRewritten = 0;
+
 static NSURLRequest *XLPrepared(NSURLRequest *request) {
     NSURLRequest *r = XLRewriteRequest(request);
+    gReqTotal++;
+    if (r != request) gReqRewritten++;
     XLLogRequest(r == request ? @"REQ " : @"REQ*", request, r);
     return r;
 }
@@ -189,6 +203,9 @@ static NSURLRequest *XLPreparedURL(NSURL *url) {
 - (NSURLSessionUploadTask *)xl_uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL completionHandler:(XLRespBlock)completionHandler;
 - (NSURLSessionDownloadTask *)xl_downloadTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURL *location, NSURLResponse *response, NSError *error))completionHandler;
 - (NSURLSessionDownloadTask *)xl_downloadTaskWithRequest:(NSURLRequest *)request;
+- (NSURLSessionDownloadTask *)xl_downloadTaskWithURL:(NSURL *)url completionHandler:(void (^)(NSURL *location, NSURLResponse *response, NSError *error))completionHandler;
+- (NSURLSessionDownloadTask *)xl_downloadTaskWithURL:(NSURL *)url;
+- (NSURLSessionUploadTask *)xl_uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL;
 @end
 
 @implementation NSURLSession (XLSelfHost)
@@ -229,6 +246,23 @@ static NSURLRequest *XLPreparedURL(NSURL *url) {
     return [self xl_uploadTaskWithRequest:r fromFile:fileURL completionHandler:XLWrapCompletion(r, completionHandler)];
 }
 
+- (NSURLSessionUploadTask *)xl_uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL {
+    return [self xl_uploadTaskWithRequest:XLPrepared(request) fromFile:fileURL];
+}
+
+- (NSURLSessionDownloadTask *)xl_downloadTaskWithURL:(NSURL *)url completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))completionHandler {
+    NSURLRequest *r = XLPreparedURL(url);
+    if (!completionHandler) return [self xl_downloadTaskWithRequest:r completionHandler:nil];
+    return [self xl_downloadTaskWithRequest:r completionHandler:^(NSURL *loc, NSURLResponse *resp, NSError *e) {
+        XLLogResponse(r, nil, resp, e);
+        completionHandler(loc, resp, e);
+    }];
+}
+
+- (NSURLSessionDownloadTask *)xl_downloadTaskWithURL:(NSURL *)url {
+    return [self xl_downloadTaskWithRequest:XLPreparedURL(url)];
+}
+
 - (NSURLSessionDownloadTask *)xl_downloadTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))completionHandler {
     NSURLRequest *r = XLPrepared(request);
     if (!completionHandler) return [self xl_downloadTaskWithRequest:r completionHandler:nil];
@@ -256,9 +290,10 @@ static void XLSwizzle(Class cls, SEL origSel, SEL altSel) {
 static BOOL XLIsPromoKey(id key) {
     if (![key isKindOfClass:[NSString class]]) return NO;
     NSString *s = (NSString *)key;
-    return [s isEqualToString:kPromoKey]
-        || [s isEqualToString:@"charge.promotion.banner"]
-        || [s isEqualToString:@"charge.promotion.claim"];
+    if ([s hasPrefix:@"charge.promotion."]) return YES;
+    if ([s hasPrefix:@"promotion."] && [s rangeOfString:@"free50"].location != NSNotFound) return YES;
+    if ([s rangeOfString:@"free50kWhChargeCard"].location != NSNotFound) return YES;
+    return NO;
 }
 
 // 充电页「免费领70度充电卡」属于原后端活动，自建服务端无法领取：三位一并强制为“已领取/已看过”。
@@ -268,6 +303,10 @@ static BOOL XLIsPromoKey(id key) {
 - (NSString *)xl_stringForKey:(NSString *)key;
 - (NSInteger)xl_integerForKey:(NSString *)key;
 - (double)xl_doubleForKey:(NSString *)key;
+@end
+
+@interface NSUserDefaults (XLPromoVK)
+- (id)xl_valueForKey:(NSString *)key;
 @end
 
 @implementation NSUserDefaults (XLPromo)
@@ -291,15 +330,51 @@ static BOOL XLIsPromoKey(id key) {
     if (XLIsPromoKey(key)) return 1.0;
     return [self xl_doubleForKey:key];
 }
+- (id)xl_valueForKey:(NSString *)key {
+    if (XLIsPromoKey(key)) return @YES;
+    return [self xl_valueForKey:key];
+}
 @end
 
+static BOOL XLClassHasOwnMethod(Class c, SEL sel) {
+    unsigned int n = 0;
+    Method *list = class_copyMethodList(c, &n);
+    BOOL found = NO;
+    for (unsigned int i = 0; i < n; i++) {
+        if (method_getName(list[i]) == sel) { found = YES; break; }
+    }
+    if (list) free(list);
+    return found;
+}
+
+static void XLSwizzleOwn(Class c, SEL orig, SEL alt) {
+    if (!c) return;
+    if (!XLClassHasOwnMethod(c, orig) || !XLClassHasOwnMethod(c, alt)) return;
+    Method a = class_getInstanceMethod(c, orig);
+    Method b = class_getInstanceMethod(c, alt);
+    if (a && b && a != b) method_exchangeImplementations(a, b);
+}
+
+static void XLSwizzlePromoOnClass(Class c) {
+    if (!c) return;
+    XLSwizzleOwn(c, @selector(boolForKey:), @selector(xl_boolForKey:));
+    XLSwizzleOwn(c, @selector(objectForKey:), @selector(xl_objectForKey:));
+    XLSwizzleOwn(c, @selector(stringForKey:), @selector(xl_stringForKey:));
+    XLSwizzleOwn(c, @selector(integerForKey:), @selector(xl_integerForKey:));
+    XLSwizzleOwn(c, @selector(doubleForKey:), @selector(xl_doubleForKey:));
+    XLSwizzleOwn(c, @selector(valueForKey:), @selector(xl_valueForKey:));
+}
+
 static void XLInstallPromoOverride(void) {
-    Class c = [NSUserDefaults class];
-    XLSwizzle(c, @selector(boolForKey:), @selector(xl_boolForKey:));
-    XLSwizzle(c, @selector(objectForKey:), @selector(xl_objectForKey:));
-    XLSwizzle(c, @selector(stringForKey:), @selector(xl_stringForKey:));
-    XLSwizzle(c, @selector(integerForKey:), @selector(xl_integerForKey:));
-    XLSwizzle(c, @selector(doubleForKey:), @selector(xl_doubleForKey:));
+    XLSwizzlePromoOnClass([NSUserDefaults class]);
+    Class real = object_getClass([NSUserDefaults standardUserDefaults]);
+    if (real && real != [NSUserDefaults class]) {
+        XLSwizzlePromoOnClass(real);
+    }
+    Class realStd = object_getClass([[NSUserDefaults alloc] initWithSuiteName:kGroupID]);
+    if (realStd && realStd != [NSUserDefaults class] && realStd != real) {
+        XLSwizzlePromoOnClass(realStd);
+    }
 }
 
 #pragma mark - UI
@@ -307,6 +382,7 @@ static void XLInstallPromoOverride(void) {
 static UIWindow *gOverlayWindow = nil;
 static UIViewController *gOverlayRoot = nil;
 static BOOL gAutoPromptDone = NO;
+static NSString *gProbeStatus = nil;
 
 // 让悬浮窗只在齿轮按钮上响应触摸，其余触摸交给下面 App 自己的窗口。
 @interface XLPassView : UIView
@@ -438,13 +514,14 @@ static UIViewController *XLPresenter(void) {
 
     NSString *srv = XLEffectiveServerString();
     NSString *key = XLEffectiveKey();
-    NSString *hdr = [d stringForKey:kHeaderKey] ?: @"";
     NSMutableString *s = [NSMutableString string];
+    [s appendFormat:@"构建: %@  网关: %@\n", kBuildTag, kDefaultServer];
     [s appendFormat:@"服务地址: %@\n", srv];
-    [s appendFormat:@"请求头: %@  密钥: %@\n", hdr.length ? hdr : @"(默认 X-Tracker-Secret)", key.length ? [NSString stringWithFormat:@"已生效(%lu位)", (unsigned long)key.length] : @"未填写"];
+    [s appendFormat:@"请求头: %@  密钥: %@\n", XLEffectiveHeaderName(), key.length ? [NSString stringWithFormat:@"已生效(%lu位)", (unsigned long)key.length] : @"未填写"];
     [s appendFormat:@"改写开关: %@\n", bypass ? @"直连原服务器(暂停改写)" : @"改写→自建服务端"];
-    [s appendFormat:@"免责标记: %d  promo.handled: %d\n", [d boolForKey:kLegalKey], [d boolForKey:kPromoKey]];
-    [s appendFormat:@"promo.banner: %@  promo.claim: %@\n", [d objectForKey:@"charge.promotion.banner"] ?: @"nil", [d objectForKey:@"charge.promotion.claim"] ?: @"nil"];
+    [s appendFormat:@"拦截请求: 共%d条 / 改写%d条\n", gReqTotal, gReqRewritten];
+    [s appendFormat:@"启动探测: %@\n", gProbeStatus ?: @"(未开始)"];
+    [s appendFormat:@"免责标记: %d  promo.handled: %d  UD类: %@\n", [d boolForKey:kLegalKey], [d boolForKey:kPromoKey], NSStringFromClass(object_getClass([NSUserDefaults standardUserDefaults]))];
     [s appendString:@"---- 最近网络请求（请求/响应）----\n"];
     NSString *logs = XLLogSnapshot();
     NSArray<NSString *> *lines = logs.length ? [logs componentsSeparatedByString:@"\n"] : @[];
@@ -607,6 +684,13 @@ static void XLInstallSwizzles(void) {
     XLSwizzle(c, @selector(uploadTaskWithRequest:fromFile:completionHandler:), @selector(xl_uploadTaskWithRequest:fromFile:completionHandler:));
     XLSwizzle(c, @selector(downloadTaskWithRequest:completionHandler:), @selector(xl_downloadTaskWithRequest:completionHandler:));
     XLSwizzle(c, @selector(downloadTaskWithRequest:), @selector(xl_downloadTaskWithRequest:));
+    if (class_getInstanceMethod(c, @selector(uploadTaskWithRequest:fromFile:))) {
+        XLSwizzle(c, @selector(uploadTaskWithRequest:fromFile:), @selector(xl_uploadTaskWithRequest:fromFile:));
+    }
+    if (class_getInstanceMethod(c, @selector(downloadTaskWithURL:completionHandler:))) {
+        XLSwizzle(c, @selector(downloadTaskWithURL:completionHandler:), @selector(xl_downloadTaskWithURL:completionHandler:));
+        XLSwizzle(c, @selector(downloadTaskWithURL:), @selector(xl_downloadTaskWithURL:));
+    }
 }
 
 static void XLSetBoolEverywhere(NSString *key) {
@@ -620,21 +704,58 @@ static void XLSetBoolEverywhere(NSString *key) {
     }
 }
 
+static void XLScanHidePromoView(UIView *v, NSInteger depth) {
+    if (!v || depth > 40) return;
+    NSString *ident = v.accessibilityIdentifier;
+    if ([ident isKindOfClass:[NSString class]] && [ident hasPrefix:@"charge.promotion."]) {
+        v.hidden = YES;
+        v.alpha = 0.0;
+        v.userInteractionEnabled = NO;
+    }
+    NSArray<UIView *> *subs = v.subviews;
+    for (UIView *sub in subs) {
+        XLScanHidePromoView(sub, depth + 1);
+    }
+}
+
+static void XLHidePromoInWindows(void) {
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)sc).windows) {
+            if (w == gOverlayWindow) continue;
+            XLScanHidePromoView(w, 0);
+        }
+    }
+}
+
+static void XLProbeServer(void) {
+    NSString *s = XLEffectiveServerString();
+    while (s.length > 1 && [s hasSuffix:@"/"]) s = [s substringToIndex:s.length - 1];
+    NSString *u = [s stringByAppendingString:@"/healthz?probe=ios"];
+    NSURL *url = [NSURL URLWithString:u];
+    if (!url) { gProbeStatus = @"bad server url"; return; }
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:url];
+    r.timeoutInterval = 8;
+    NSString *key = XLEffectiveKey();
+    if (key.length) [r setValue:key forHTTPHeaderField:XLEffectiveHeaderName()];
+    gProbeStatus = @"probe: running";
+    [[NSURLSession sharedSession] dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *resp, NSError *e) {
+        NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : -1;
+        gProbeStatus = [NSString stringWithFormat:@"probe: code=%ld err=%@ len=%lu", (long)code, e ? e.localizedDescription : @"(none)", (unsigned long)d.length];
+        XLLog(@"%@", gProbeStatus);
+    }];
+}
+
 __attribute__((constructor)) static void XLInit(void) {
     XLForceAcceptDisclaimer();
     XLInstallSwizzles();
 
-    // 迁移旧版本保存的 7860 直连地址到网关地址（7862）
+    // 旧版本的地址/直连开关全部作废：只认 V2 配置，保证升级后默认走网关；直连开关仅本次进程有效。
     NSUserDefaults *ud0 = [NSUserDefaults standardUserDefaults];
-    NSString *storedSrv = [ud0 stringForKey:kServerKey];
-    if (storedSrv.length) {
-        NSString *norm = XLNormalizeServer(storedSrv);
-        if (![norm isEqualToString:storedSrv]) {
-            [ud0 setObject:norm forKey:kServerKey];
-            [ud0 synchronize];
-            XLLog(@"migrated server %@ -> %@", storedSrv, norm);
-        }
-    }
+    [ud0 removeObjectForKey:kLegacyBypassKey];
+    [ud0 removeObjectForKey:@"XLBypassRewrite"];
+    [ud0 setBool:NO forKey:kBypassKey];
+    [ud0 synchronize];
 
     // 充电页「免费领70度充电卡」推广属于原后端活动，自建服务端无法领取：
     // 预置标记 + hook NSUserDefaults 让三个键恒为已处理，彻底不弹窗/不显示横幅。
@@ -642,7 +763,11 @@ __attribute__((constructor)) static void XLInit(void) {
     XLSetBoolEverywhere(@"charge.promotion.banner");
     XLSetBoolEverywhere(@"charge.promotion.claim");
     XLInstallPromoOverride();
-    XLLog(@"XLInit done server=%@ bypass=%@", XLEffectiveServerString(), [[NSUserDefaults standardUserDefaults] boolForKey:kBypassKey] ? @"YES" : @"NO");
+    XLLog(@"XLInit %@ server=%@ bypass=%@", kBuildTag, XLEffectiveServerString(), XLIsBypass() ? @"YES" : @"NO");
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_global_queue(0, 0), ^{
+        XLProbeServer();
+    });
 
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidBecomeActiveNotification
@@ -655,5 +780,9 @@ __attribute__((constructor)) static void XLInit(void) {
         if (UIApplication.sharedApplication.applicationState != UIApplicationStateBackground) {
             XLSetupOverlay();
         }
+
+        [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
+            XLHidePromoInWindows();
+        }];
     });
 }
