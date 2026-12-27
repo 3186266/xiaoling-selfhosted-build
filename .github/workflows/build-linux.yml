@@ -70,6 +70,17 @@ jobs:
           cp ../libxiaolingcfg.dylib "$APP/Frameworks/libxiaolingcfg.dylib"
           python3 ../inject_dylib.py "$APP/leapmotor" "@executable_path/Frameworks/libxiaolingcfg.dylib"
           python3 - <<'PY'
+          p = 'Payload/leapmotor.app/leapmotor'
+          d = open(p, 'rb').read()
+          old = b'https://leapmotor.dreamforge.top/api'
+          new = b'http://43.226.44.69/xl-gateway-1/api'
+          assert len(old) == 36 and len(new) == 36, (len(old), len(new))
+          assert d.count(old) == 1, d.count(old)
+          d = d.replace(old, new)
+          open(p, 'wb').write(d)
+          print('patched API base url ->', new.decode())
+          PY
+          python3 - <<'PY'
           import plistlib
           p = 'Payload/leapmotor.app/Info.plist'
           d = plistlib.load(open(p, 'rb'))
