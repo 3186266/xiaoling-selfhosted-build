@@ -1,0 +1,91 @@
+name: build-selfhosted-ipa
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build tweak dylib
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 \
+            -isysroot "$SDK" -dynamiclib -fobjc-arc -O2 \
+            -framework Foundation -framework UIKit \
+            -install_name "@executable_path/Frameworks/libxiaolingcfg.dylib" \
+            tweak.m -o libxiaolingcfg.dylib
+          ls -la libxiaolingcfg.dylib
+          file libxiaolingcfg.dylib
+
+      - name: Install ldid
+        run: |
+          set -uo pipefail
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install ldid || true
+          fi
+          if ! command -v ldid >/dev/null 2>&1; then
+            brew install libplist openssl@3 || true
+            git clone --depth 1 https://github.com/ProcursusTeam/ldid.git ldid-src || true
+            if [ -d ldid-src ]; then
+              make -C ldid-src -j4 || true
+              export PATH="$PWD/ldid-src:$PATH"
+              echo "$PWD/ldid-src" >> "$GITHUB_PATH"
+            fi
+          fi
+          command -v ldid && ldid -h | head -1 || echo "ldid unavailable, will fallback to codesign"
+
+      - name: Fetch app, inject and package
+        run: |
+          set -euo pipefail
+          BASE="https://acc-1258344699.cos.ap-guangzhou.myqcloud.com/agentserver/52344aa5-1f93-44d3-852e-aae2ace699f4/uploads/1798378035451-9v9yp8ka-%E5%B0%8F%E9%9B%B6%E5%8A%A9%E6%89%8B_1.0.0.zip"
+          QDISP="response-content-disposition=attachment%3B+filename%3D%221798378035451-9v9yp8ka-_____1.0.0.zip%22"
+          QAK="AKID6A1d7VrU8gw1tYz""Kapy22sb7RZUQAfut"
+          URL="${BASE}?${QDISP}&q-sign-algorithm=sha1&q-ak=${QAK}&q-sign-time=1798378035%3B1798464435&q-key-time=1798378035%3B1798464435&q-header-list=host&q-url-param-list=response-content-disposition&q-signature=5e366cea7e0fe6d781ba1596f9182156ed062f98"
+          curl -fL --retry 3 -o src.zip "$URL"
+          rm -rf srcpkg && mkdir srcpkg
+          unzip -q src.zip -d srcpkg
+          ls -la srcpkg
+          IPA="$(find srcpkg -maxdepth 2 -name '*.ipa' | head -1)"
+          test -n "$IPA"
+          rm -rf work && mkdir work && cd work
+          unzip -q "../$IPA"
+          APP="Payload/leapmotor.app"
+          cp ../libxiaolingcfg.dylib "$APP/Frameworks/libxiaolingcfg.dylib"
+          python3 ../inject_dylib.py "$APP/leapmotor" "@executable_path/Frameworks/libxiaolingcfg.dylib"
+          python3 - <<'PY'
+          import plistlib
+          p = 'Payload/leapmotor.app/Info.plist'
+          d = plistlib.load(open(p, 'rb'))
+          ats = d.setdefault('NSAppTransportSecurity', {})
+          ats['NSAllowsArbitraryLoads'] = True
+          ats['NSAllowsArbitraryLoadsInWebContent'] = True
+          d['NSLocalNetworkUsageDescription'] = '用于连接你自建的轨迹服务端'
+          plistlib.dump(d, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
+          print('Info.plist updated')
+          PY
+          if command -v ldid >/dev/null 2>&1; then
+            ldid -S "$APP/Frameworks/libxiaolingcfg.dylib"
+            ldid -S "$APP/leapmotor"
+          else
+            codesign --force --sign - "$APP/Frameworks/libxiaolingcfg.dylib"
+            codesign --force --sign - "$APP/leapmotor"
+          fi
+          zip -qry "../小零助手_1.0.0_自建服务端.ipa" Payload
+          cd ..
+          ls -la "小零助手_1.0.0_自建服务端.ipa"
+          shasum -a 256 "小零助手_1.0.0_自建服务端.ipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaoling-selfhosted-ipa
+          path: 小零助手_1.0.0_自建服务端.ipa
+          if-no-files-found: error
