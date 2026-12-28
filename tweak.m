@@ -1,13 +1,14 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 static NSString *const kServerKey = @"XLServerURLV2";
 static NSString *const kAPIKeyKey = @"XLAPIKeyV2";
 static NSString *const kHeaderKey = @"XLAPIKeyHeaderV2";
 static NSString *const kBypassKey = @"XLBypassRewriteV2";
 static NSString *const kLegacyBypassKey = @"XLBypassRewrite";
-static NSString *const kBuildTag = @"v7-axhide";
+static NSString *const kBuildTag = @"v8-axcover";
 static NSString *const kOldHost = @"leapmotor.dreamforge.top";
 static NSString *const kLegalKey = @"legal.disclaimer.accepted.v1";
 static NSString *const kPromoKey = @"promotion.free50kWhChargeCard.handled";
@@ -22,6 +23,9 @@ static NSString *const kDefaultKey = @"OwHJ3IXjQlFrq74h8TPo";
 static NSMutableArray<NSString *> *gLogLines = nil;
 static NSDateFormatter *gLogFmt = nil;
 static NSObject *gLogLock = nil;
+static volatile int gPromoHits = 0;
+static NSString *gPromoLast = nil;
+static NSString *gPromoLastLogged = nil;
 
 static NSObject *XLLogLock(void) {
     static dispatch_once_t once;
@@ -290,9 +294,10 @@ static void XLSwizzle(Class cls, SEL origSel, SEL altSel) {
 static BOOL XLIsPromoKey(id key) {
     if (![key isKindOfClass:[NSString class]]) return NO;
     NSString *s = (NSString *)key;
-    if ([s hasPrefix:@"charge.promotion."]) return YES;
-    if ([s hasPrefix:@"promotion."] && [s rangeOfString:@"free50"].location != NSNotFound) return YES;
+    // 只处理推广弹窗的“已处理”标记；charge.promotion.banner / charge.promotion.claim 是
+    // SwiftUI 的 accessibilityIdentifier（不是 UserDefaults 键），不要在这里拦截。
     if ([s rangeOfString:@"free50kWhChargeCard"].location != NSNotFound) return YES;
+    if ([s hasPrefix:@"promotion."] && [s rangeOfString:@"free50"].location != NSNotFound) return YES;
     return NO;
 }
 
@@ -533,6 +538,8 @@ static UIViewController *XLPresenter(void) {
     [s appendFormat:@"拦截请求: 共%d条 / 改写%d条\n", gReqTotal, gReqRewritten];
     [s appendFormat:@"启动探测: %@\n", gProbeStatus ?: @"(未开始)"];
     [s appendFormat:@"免责标记: %d  promo.handled: %d  UD类: %@\n", [d boolForKey:kLegalKey], [d boolForKey:kPromoKey], NSStringFromClass(object_getClass([NSUserDefaults standardUserDefaults]))];
+    [s appendFormat:@"推广横幅扫描: 命中%d  最近: %@\n", gPromoHits, gPromoLast ?: @"(未命中)"];
+    [s appendString:@"数据通道: 基地址已指向自建网关（App 请求不经 swizzle，是否到达看服务端日志）\n"];
     [s appendString:@"---- 最近网络请求（请求/响应）----\n"];
     NSString *logs = XLLogSnapshot();
     NSArray<NSString *> *lines = logs.length ? [logs componentsSeparatedByString:@"\n"] : @[];
@@ -724,29 +731,62 @@ static BOOL XLPromoText(NSString *t) {
     if ([t rangeOfString:@"70度"].location != NSNotFound) return YES;
     if ([t rangeOfString:@"小零助手福利"].location != NSNotFound) return YES;
     if ([t rangeOfString:@"立即领取"].location != NSNotFound) return YES;
+    if ([t rangeOfString:@"去领取"].location != NSNotFound) return YES;
     return NO;
 }
 
 static BOOL XLRectBad(CGRect r) {
     return isnan(r.origin.x) || isinf(r.origin.x) || isnan(r.origin.y) || isinf(r.origin.y) ||
+           isnan(r.size.width) || isinf(r.size.width) || isnan(r.size.height) || isinf(r.size.height) ||
            r.size.width <= 0.0 || r.size.height <= 0.0;
+}
+
+static CGRect XLClipRect(CGRect r, CGRect b) {
+    CGFloat x0 = fmax(r.origin.x, b.origin.x);
+    CGFloat y0 = fmax(r.origin.y, b.origin.y);
+    CGFloat x1 = fmin(r.origin.x + r.size.width, b.origin.x + b.size.width);
+    CGFloat y1 = fmin(r.origin.y + r.size.height, b.origin.y + b.size.height);
+    if (x1 <= x0 || y1 <= y0) return CGRectMake(0.0, 0.0, 0.0, 0.0);
+    return CGRectMake(x0, y0, x1 - x0, y1 - y0);
+}
+
+// 无障碍元素的 accessibilityFrame 是屏幕坐标；统一换到 window 坐标并裁剪，失败则退回原值。
+static CGRect XLWindowRectFromScreenFrame(UIWindow *w, CGRect fr) {
+    if (XLRectBad(fr)) return CGRectMake(0.0, 0.0, 0.0, 0.0);
+    CGRect out = fr;
+    if (w.screen) {
+        CGRect conv = CGRectMake(0.0, 0.0, 0.0, 0.0);
+        @try {
+            conv = [w convertRect:fr fromCoordinateSpace:w.screen.coordinateSpace];
+        } @catch (__unused NSException *e) {
+            conv = CGRectMake(0.0, 0.0, 0.0, 0.0);
+        }
+        if (!XLRectBad(conv)) {
+            CGRect cc = XLClipRect(conv, w.bounds);
+            if (!XLRectBad(cc)) out = conv;
+        }
+    }
+    CGRect inter = XLClipRect(out, w.bounds);
+    if (XLRectBad(inter)) return CGRectMake(0.0, 0.0, 0.0, 0.0);
+    return inter;
 }
 
 static void XLCoverFrameInWindow(UIWindow *w, CGRect screenFrame) {
     if (!w || XLRectBad(screenFrame)) return;
-    CGRect winFrame = [w convertRect:screenFrame fromCoordinateSpace:w.screen.coordinateSpace];
+    CGRect winFrame = XLWindowRectFromScreenFrame(w, screenFrame);
     if (XLRectBad(winFrame)) return;
     CGRect b = w.bounds;
     CGFloat area = winFrame.size.width * winFrame.size.height;
+    if (area <= 4.0) return;
+    // 避免误盖整屏容器（推广横幅/按钮远小于整屏 60%）
+    if (area > b.size.width * b.size.height * 0.60) return;
     CGFloat midX = winFrame.origin.x + winFrame.size.width / 2.0;
     CGFloat midY = winFrame.origin.y + winFrame.size.height / 2.0;
-    // 避免误盖整屏容器
-    if (area <= 4.0 || area > b.size.width * b.size.height * 0.55) return;
     for (UIView *sv in w.subviews) {
         if (sv.tag == XL_COVER_TAG_LIVE || sv.tag == XL_COVER_TAG_STALE) {
             CGFloat smx = sv.frame.origin.x + sv.frame.size.width / 2.0;
             CGFloat smy = sv.frame.origin.y + sv.frame.size.height / 2.0;
-            if (fabs(smx - midX) < 6.0 && fabs(smy - midY) < 6.0) {
+            if (fabs(smx - midX) < 8.0 && fabs(smy - midY) < 8.0) {
                 sv.tag = XL_COVER_TAG_LIVE;
                 return;
             }
@@ -758,62 +798,136 @@ static void XLCoverFrameInWindow(UIWindow *w, CGRect screenFrame) {
     cover.tag = XL_COVER_TAG_LIVE;
     cover.backgroundColor = [UIColor systemBackgroundColor];
     cover.userInteractionEnabled = YES;
+    cover.accessibilityIdentifier = @"xl.promo.cover";
     [w addSubview:cover];
 }
 
-static void XLScanPromoElement(id elem, UIWindow *w, NSInteger depth, NSMutableSet *seen) {
-    if (!elem || depth > 30) return;
+static NSString *XLStringProp(id obj, SEL sel) {
+    if (!obj || ![obj isKindOfClass:[NSObject class]]) return nil;
+    if (![(NSObject *)obj respondsToSelector:sel]) return nil;
+    id v = nil;
+    @try {
+        typedef id (*XLIdMsgSend)(id, SEL);
+        v = ((XLIdMsgSend)objc_msgSend)(obj, sel);
+    } @catch (__unused NSException *e) {
+        v = nil;
+    }
+    return [v isKindOfClass:[NSString class]] ? (NSString *)v : nil;
+}
+
+static void XLRecordPromoHit(UIWindow *w, NSString *ident, NSString *label, CGRect fr) {
+    gPromoHits++;
+    NSString *desc = [NSString stringWithFormat:@"id=%@ label=%@ frame={%.0f,%.0f,%.0f,%.0f}",
+                      ident.length ? ident : @"-", label.length ? label : @"-",
+                      fr.origin.x, fr.origin.y, fr.size.width, fr.size.height];
+    gPromoLast = desc;
+    if (![gPromoLastLogged isEqualToString:desc]) {
+        gPromoLastLogged = [desc copy];
+        XLLog(@"PROMO hit %@", desc);
+    }
+    // 在无障碍命中前先把对应的视图层本身隐藏掉（SwiftUI 某些版本会暴露真实 UIView）
+    XLCoverFrameInWindow(w, fr);
+}
+
+// 遍历 SwiftUI/UIKit 无障碍树：SwiftUI 的 accessibilityIdentifier 只在无障碍元素上暴露，
+// 不在 UIView.accessibilityIdentifier 上，所以必须从 accessibilityElements / accessibilityElementAtIndex 取。
+static void XLScanPromoElement(id elem, UIWindow *w, NSInteger depth, NSMutableSet *seen, int *budget) {
+    if (!elem || depth > 24 || *budget <= 0) return;
     if (![elem isKindOfClass:[NSObject class]]) return;
+    (*budget)--;
     NSString *ptrKey = [NSString stringWithFormat:@"%p", elem];
     if ([seen containsObject:ptrKey]) return;
     [seen addObject:ptrKey];
 
+    NSString *ident = XLStringProp(elem, @selector(accessibilityIdentifier));
+    NSString *label = XLStringProp(elem, @selector(accessibilityLabel));
+
+    BOOL idHit = (ident.length && [ident hasPrefix:@"charge.promotion."]);
+    BOOL textHit = XLPromoText(ident) || XLPromoText(label);
+    if (idHit || textHit) {
+        CGRect fr = CGRectMake(0.0, 0.0, 0.0, 0.0);
+        if ([(NSObject *)elem respondsToSelector:@selector(accessibilityFrame)]) {
+            @try { fr = [(NSObject *)elem accessibilityFrame]; } @catch (__unused NSException *e) { fr = CGRectMake(0.0, 0.0, 0.0, 0.0); }
+        }
+        if (XLRectBad(fr) && [elem isKindOfClass:[UIView class]]) {
+            UIView *v = (UIView *)elem;
+            if (v.window) fr = [v convertRect:v.bounds toView:nil];
+        }
+        XLRecordPromoHit(w, ident, label, fr);
+        // 若命中的是真实 UIView，直接隐藏（SwiftUI 通常命中的是 UIAccessibilityElement，则只做覆盖）
+        if ([elem isKindOfClass:[UIView class]]) {
+            UIView *v = (UIView *)elem;
+            if (v != w && v != w.rootViewController.view && !XLRectBad(v.bounds) &&
+                v.bounds.size.width < w.bounds.size.width * 0.95 &&
+                v.bounds.size.height < w.bounds.size.height * 0.6) {
+                v.hidden = YES;
+                v.alpha = 0.0;
+                v.userInteractionEnabled = NO;
+            }
+        }
+    }
+
     if ([elem isKindOfClass:[UIView class]]) {
         UIView *v = (UIView *)elem;
-        if ([v.accessibilityIdentifier isKindOfClass:[NSString class]] &&
-            [v.accessibilityIdentifier hasPrefix:@"charge.promotion."]) {
-            v.hidden = YES;
-            v.alpha = 0.0;
-            v.userInteractionEnabled = NO;
+        for (UIView *sub in [v.subviews copy]) {
+            XLScanPromoElement(sub, w, depth + 1, seen, budget);
         }
     }
-    if ([elem isKindOfClass:[NSObject class]] && [(NSObject *)elem respondsToSelector:@selector(accessibilityLabel)]) {
-        NSString *label = [(NSObject *)elem accessibilityLabel];
-        if (XLPromoText(label)) {
-            if ([(NSObject *)elem respondsToSelector:@selector(accessibilityFrame)]) {
-                CGRect fr = [(NSObject *)elem accessibilityFrame];
-                XLCoverFrameInWindow(w, fr);
-            }
-        }
+
+    // 1) accessibilityElements（数组，SwiftUI 常用）
+    NSArray *ae = nil;
+    if ([(NSObject *)elem respondsToSelector:@selector(accessibilityElements)]) {
+        @try {
+            id r = [(NSObject *)elem accessibilityElements];
+            if ([r isKindOfClass:[NSArray class]]) ae = (NSArray *)r;
+        } @catch (__unused NSException *e) { ae = nil; }
     }
-    if ([(NSObject *)elem respondsToSelector:@selector(accessibilityElementCount)]) {
-        NSInteger n = [(NSObject *)elem accessibilityElementCount];
-        if (n > 0 && n < 200) {
+    if (ae.count > 0 && ae.count <= 3000) {
+        for (id c in ae) {
+            XLScanPromoElement(c, w, depth + 1, seen, budget);
+            if (*budget <= 0) return;
+        }
+        return;
+    }
+    // 2) accessibilityElementCount / accessibilityElementAtIndex
+    if ([(NSObject *)elem respondsToSelector:@selector(accessibilityElementCount)] &&
+        [(NSObject *)elem respondsToSelector:@selector(accessibilityElementAtIndex:)]) {
+        NSInteger n = 0;
+        @try { n = [(NSObject *)elem accessibilityElementCount]; } @catch (__unused NSException *e) { n = 0; }
+        if (n > 0 && n <= 1500) {
             for (NSInteger i = 0; i < n; i++) {
-                id child = [(NSObject *)elem accessibilityElementAtIndex:i];
-                XLScanPromoElement(child, w, depth + 1, seen);
+                id c = nil;
+                @try { c = [(NSObject *)elem accessibilityElementAtIndex:i]; } @catch (__unused NSException *e) { c = nil; }
+                if (c) XLScanPromoElement(c, w, depth + 1, seen, budget);
+                if (*budget <= 0) return;
             }
-        }
-    }
-    if ([elem isKindOfClass:[UIView class]]) {
-        NSArray<UIView *> *subs = ((UIView *)elem).subviews;
-        for (UIView *sub in subs) {
-            XLScanPromoElement(sub, w, depth + 1, seen);
         }
     }
 }
 
 static void XLHidePromoInWindows(void) {
+    gPromoHits = 0;
     for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
         if (![sc isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *w in ((UIWindowScene *)sc).windows) {
-            if (w == gOverlayWindow) continue;
+            if (w == gOverlayWindow || w.hidden) continue;
+            if (w.bounds.size.width < 100 || w.bounds.size.height < 100) continue;
+            // 有弹窗/诊断页盖在上面时撤掉覆盖层，避免白块压在弹窗文字上
+            if (w.rootViewController && w.rootViewController.presentedViewController) {
+                for (UIView *sv in w.subviews) {
+                    if (sv.tag == XL_COVER_TAG_LIVE || sv.tag == XL_COVER_TAG_STALE) {
+                        dispatch_async(dispatch_get_main_queue(), ^{ [sv removeFromSuperview]; });
+                    }
+                }
+                continue;
+            }
             // 先把上一轮覆盖标记为过期，本轮命中会重新标回 LIVE
             for (UIView *sv in w.subviews) {
                 if (sv.tag == XL_COVER_TAG_LIVE) sv.tag = XL_COVER_TAG_STALE;
             }
             NSMutableSet *seen = [NSMutableSet set];
-            XLScanPromoElement(w, w, 0, seen);
+            int budget = 4000;
+            XLScanPromoElement(w, w, 0, seen, &budget);
             for (UIView *sv in w.subviews) {
                 if (sv.tag == XL_COVER_TAG_STALE) {
                     dispatch_async(dispatch_get_main_queue(), ^{ [sv removeFromSuperview]; });
@@ -853,10 +967,9 @@ __attribute__((constructor)) static void XLInit(void) {
     [ud0 synchronize];
 
     // 充电页「免费领70度充电卡」推广属于原后端活动，自建服务端无法领取：
-    // 预置标记 + hook NSUserDefaults 让三个键恒为已处理，彻底不弹窗/不显示横幅。
+    // 1) 预置弹窗“已处理”标记并 hook NSUserDefaults 让弹窗不出现；
+    // 2) 充电页常驻横幅由 SwiftUI 无条件渲染，改为无障碍树扫描 + 同色覆盖层遮住。
     XLSetBoolEverywhere(kPromoKey);
-    XLSetBoolEverywhere(@"charge.promotion.banner");
-    XLSetBoolEverywhere(@"charge.promotion.claim");
     XLInstallPromoOverride();
     XLLog(@"XLInit %@ server=%@ bypass=%@", kBuildTag, XLEffectiveServerString(), XLIsBypass() ? @"YES" : @"NO");
 
