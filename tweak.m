@@ -7,7 +7,7 @@ static NSString *const kAPIKeyKey = @"XLAPIKeyV2";
 static NSString *const kHeaderKey = @"XLAPIKeyHeaderV2";
 static NSString *const kBypassKey = @"XLBypassRewriteV2";
 static NSString *const kLegacyBypassKey = @"XLBypassRewrite";
-static NSString *const kBuildTag = @"v6-patch80";
+static NSString *const kBuildTag = @"v7-axhide";
 static NSString *const kOldHost = @"leapmotor.dreamforge.top";
 static NSString *const kLegalKey = @"legal.disclaimer.accepted.v1";
 static NSString *const kPromoKey = @"promotion.free50kWhChargeCard.handled";
@@ -715,17 +715,81 @@ static void XLSetBoolEverywhere(NSString *key) {
     }
 }
 
-static void XLScanHidePromoView(UIView *v, NSInteger depth) {
-    if (!v || depth > 40) return;
-    NSString *ident = v.accessibilityIdentifier;
-    if ([ident isKindOfClass:[NSString class]] && [ident hasPrefix:@"charge.promotion."]) {
-        v.hidden = YES;
-        v.alpha = 0.0;
-        v.userInteractionEnabled = NO;
+#define XL_COVER_TAG_LIVE  0x584C5052
+#define XL_COVER_TAG_STALE 0x584C5053
+
+static BOOL XLPromoText(NSString *t) {
+    if (![t isKindOfClass:[NSString class]] || !t.length) return NO;
+    if ([t rangeOfString:@"免费领"].location != NSNotFound) return YES;
+    if ([t rangeOfString:@"70度"].location != NSNotFound) return YES;
+    if ([t rangeOfString:@"小零助手福利"].location != NSNotFound) return YES;
+    if ([t rangeOfString:@"立即领取"].location != NSNotFound) return YES;
+    return NO;
+}
+
+static void XLCoverFrameInWindow(UIWindow *w, CGRect screenFrame) {
+    if (!w || CGRectIsNull(screenFrame) || CGRectIsEmpty(screenFrame)) return;
+    CGRect winFrame = [w convertRect:screenFrame fromCoordinateSpace:w.screen.coordinateSpace];
+    if (CGRectIsNull(winFrame) || CGRectIsEmpty(winFrame)) return;
+    CGRect b = w.bounds;
+    CGFloat area = winFrame.size.width * winFrame.size.height;
+    // 避免误盖整屏容器
+    if (area <= 4.0 || area > b.size.width * b.size.height * 0.55) return;
+    for (UIView *sv in w.subviews) {
+        if (sv.tag == XL_COVER_TAG_LIVE || sv.tag == XL_COVER_TAG_STALE) {
+            if (fabs(CGRectGetMidX(sv.frame) - CGRectGetMidX(winFrame)) < 6.0 &&
+                fabs(CGRectGetMidY(sv.frame) - CGRectGetMidY(winFrame)) < 6.0) {
+                sv.tag = XL_COVER_TAG_LIVE;
+                return;
+            }
+        }
     }
-    NSArray<UIView *> *subs = v.subviews;
-    for (UIView *sub in subs) {
-        XLScanHidePromoView(sub, depth + 1);
+    UIView *cover = [[UIView alloc] initWithFrame:CGRectInset(winFrame, -2.0, -2.0)];
+    cover.tag = XL_COVER_TAG_LIVE;
+    cover.backgroundColor = [UIColor systemBackgroundColor];
+    cover.userInteractionEnabled = YES;
+    [w addSubview:cover];
+}
+
+static void XLScanPromoElement(id elem, UIWindow *w, NSInteger depth, NSMutableSet *seen) {
+    if (!elem || depth > 30) return;
+    if (![elem isKindOfClass:[NSObject class]]) return;
+    NSString *ptrKey = [NSString stringWithFormat:@"%p", elem];
+    if ([seen containsObject:ptrKey]) return;
+    [seen addObject:ptrKey];
+
+    if ([elem isKindOfClass:[UIView class]]) {
+        UIView *v = (UIView *)elem;
+        if ([v.accessibilityIdentifier isKindOfClass:[NSString class]] &&
+            [v.accessibilityIdentifier hasPrefix:@"charge.promotion."]) {
+            v.hidden = YES;
+            v.alpha = 0.0;
+            v.userInteractionEnabled = NO;
+        }
+    }
+    if ([elem isKindOfClass:[NSObject class]] && [(NSObject *)elem respondsToSelector:@selector(accessibilityLabel)]) {
+        NSString *label = [(NSObject *)elem accessibilityLabel];
+        if (XLPromoText(label)) {
+            if ([(NSObject *)elem respondsToSelector:@selector(accessibilityFrame)]) {
+                CGRect fr = [(NSObject *)elem accessibilityFrame];
+                XLCoverFrameInWindow(w, fr);
+            }
+        }
+    }
+    if ([(NSObject *)elem respondsToSelector:@selector(accessibilityElementCount)]) {
+        NSInteger n = [(NSObject *)elem accessibilityElementCount];
+        if (n > 0 && n < 200) {
+            for (NSInteger i = 0; i < n; i++) {
+                id child = [(NSObject *)elem accessibilityElementAtIndex:i];
+                XLScanPromoElement(child, w, depth + 1, seen);
+            }
+        }
+    }
+    if ([elem isKindOfClass:[UIView class]]) {
+        NSArray<UIView *> *subs = ((UIView *)elem).subviews;
+        for (UIView *sub in subs) {
+            XLScanPromoElement(sub, w, depth + 1, seen);
+        }
     }
 }
 
@@ -734,7 +798,17 @@ static void XLHidePromoInWindows(void) {
         if (![sc isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *w in ((UIWindowScene *)sc).windows) {
             if (w == gOverlayWindow) continue;
-            XLScanHidePromoView(w, 0);
+            // 先把上一轮覆盖标记为过期，本轮命中会重新标回 LIVE
+            for (UIView *sv in w.subviews) {
+                if (sv.tag == XL_COVER_TAG_LIVE) sv.tag = XL_COVER_TAG_STALE;
+            }
+            NSMutableSet *seen = [NSMutableSet set];
+            XLScanPromoElement(w, w, 0, seen);
+            for (UIView *sv in w.subviews) {
+                if (sv.tag == XL_COVER_TAG_STALE) {
+                    dispatch_async(dispatch_get_main_queue(), ^{ [sv removeFromSuperview]; });
+                }
+            }
         }
     }
 }
