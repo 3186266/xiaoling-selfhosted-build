@@ -370,11 +370,17 @@ def build_climate_summary(ac_ms, start_temp, end_temp):
 
 
 def build_vehicle_spec():
-    return {
+    core = {
         "powertrain": "bev",
         "batteryKwh": BATTERY_KWH, "battery_kwh": BATTERY_KWH,
         "cltcKm": CLTC_KM, "cltc_km": CLTC_KM,
     }
+    out = dict(core)
+    # 兼容外层再包一层 spec / vehicleSpec 的解析方式（多余键会被 Decodable 忽略）
+    out["spec"] = dict(core)
+    out["vehicleSpec"] = dict(core)
+    out["vehicle_spec"] = dict(core)
+    return out
 
 
 def build_trip_item(data, t):
@@ -728,8 +734,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._ok({"ok": True, "count": 0})
             if parts[:2] == ["v1", "games"]:
                 return self._ok({"ok": True})
-            if parts[:2] == ["v1", "announcements"] or parts[:2] == ["v1", "version"] or parts[:2] == ["version"]:
-                return self._ok({"ok": True, "items": [], "announcement": None, "latest": None})
+            if parts[:2] == ["announcements", "latest"] or parts[:2] == ["v1", "announcements"] or parts[:2] == ["v1", "version"] or parts[:2] == ["version"]:
+                # 原服务端结构：{"code":200,"data":{"announcement":{"id":...,"content":...}}}；无公告时为 null
+                return self._send(200, {"code": 200, "data": {"announcement": None, "items": [], "latest": None, "ok": True}})
 
             # ---------------- /v1/vehicles/{vid}/... ----------------
             if len(parts) >= 4 and parts[:2] == ["v1", "vehicles"]:
@@ -770,7 +777,20 @@ class Handler(BaseHTTPRequestHandler):
                                      "provinceCode": "", "defaultPlan": None, "seasonalPlans": [],
                                      "publicPricing": None, "recalculatedCharges": 0})
                 if head == "battery-health":
-                    return self._ok({"vin": vin, "items": [], "points": [], "samples": [], "healthPercent": None})
+                    return self._ok({
+                        "vin": vin,
+                        "status": "unavailable",
+                        "healthPercent": None,
+                        "sampleCount": 0,
+                        "latestChargeAtMs": 0,
+                        "latestChargeId": None,
+                        "algorithmVersion": None,
+                        "eligibleCount": 0,
+                        "estimatedCapacityKwh": None,
+                        "nominalCapacityKwh": BATTERY_KWH,
+                        "minimumSocGain": 0,
+                        "items": [], "points": [], "samples": [],
+                    })
                 if head == "maintenance":
                     return self._ok({"settings": None, "records": [], "calibrations": [], "preferences": [], "items": []})
                 if head == "charge-notifications":
@@ -797,10 +817,35 @@ class Handler(BaseHTTPRequestHandler):
                     return self._ok({"ok": True, "valid": True, "items": []})
                 if head == "history-merges":
                     if method == "POST":
-                        return self._ok({"ok": True, "id": "m-%d" % now_ms(), "items": []})
+                        return self._send(200, {"code": 200, "message": "ok", "data": {"ok": True, "id": "m-%d" % now_ms(), "items": [], "recordIds": [], "record_ids": []}})
                     if method == "DELETE":
                         return self._ok({"ok": True})
-                    return self._ok({"items": [], "merges": [], "count": 0, "hasMore": False, "has_more": False})
+                    # App（iOS/Android）历史列表直接走 GET /history-merges?kind=trip|charge，
+                    # data 为数组：[{id, record, members}]，record 为行程/充电记录本身，members 为被合并的成员。
+                    kind = (qp("kind") or "trip").lower()
+                    entries = []
+                    if kind == "trip":
+                        for t in data.trips:
+                            item = build_trip_summary(data, t, include_points=False)
+                            cid = client_trip_id(t)
+                            entries.append({
+                                "id": "merge-" + cid,
+                                "clientId": cid,
+                                "client_id": cid,
+                                "kind": "trip",
+                                "vin": item.get("vin") or vin,
+                                "record": item,
+                                "members": [],
+                                "recordIds": [cid],
+                                "record_ids": [cid],
+                                "recordIDs": [cid],
+                                "createdAtMs": item.get("created_at_ms") or item.get("end_time_ms"),
+                                "updatedAtMs": item.get("updated_at_ms") or item.get("end_time_ms"),
+                                "created_at_ms": item.get("created_at_ms") or item.get("end_time_ms"),
+                                "updated_at_ms": item.get("updated_at_ms") or item.get("end_time_ms"),
+                            })
+                    # kind=charge：轨迹服务端没有充电历史数据，返回空数组
+                    return self._ok(entries)
 
                 # ---------------- 行程 ----------------
                 if head in ("trips", "records"):
