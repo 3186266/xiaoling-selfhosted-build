@@ -384,9 +384,8 @@ def build_trip_item(data, t):
     dur = max(0, et - st)
     start_soc = _int(t.get("start_soc"))
     end_soc = _int(t.get("end_soc"))
-    consumed = round(max(0.0, _num(t.get("driver_ec_kwh")) + _num(t.get("ac_ec_kwh")) + _num(t.get("other_ec_kwh"))), 3)
+    ec_sum = max(0.0, _num(t.get("driver_ec_kwh")) + _num(t.get("ac_ec_kwh")) + _num(t.get("other_ec_kwh")))
     dist = _num(t.get("distance_km"))
-    avg100 = round(consumed / dist * 100.0, 2) if dist > 0.001 else 0.0
     sr = trip_range_km(start_soc)
     er = trip_range_km(end_soc)
     pts = trip_points(data, t)
@@ -395,8 +394,26 @@ def build_trip_item(data, t):
     last_thermal = None
     start_temp = None
     end_temp = None
+    # 用点位电压×电流做梯形积分：服务器还没算出能耗字段（driver_ec_kwh 等为空）时兜底，
+    # 同时用负功率段估算能量回收。
+    trap_kwh = 0.0
+    regen_kwh = 0.0
+    last_ts = None
+    last_pw = None
     for p in pts:
         ts = _int(p.get("ts_ms"))
+        pw = None
+        if p.get("voltage_v") is not None and p.get("current_a") is not None:
+            pw = _num(p.get("voltage_v")) * _num(p.get("current_a")) / 1000.0
+        if last_pw is not None and pw is not None and last_ts is not None:
+            dt = (ts - last_ts) / 1000.0
+            if 0 < dt <= 300:
+                seg = (last_pw + pw) / 2.0 * dt / 3600.0
+                if seg >= 0:
+                    trap_kwh += seg
+                else:
+                    regen_kwh += -seg
+        last_ts, last_pw = ts, pw
         if start_temp is None and p.get("interior_temp_c") is not None:
             start_temp = _num(p.get("interior_temp_c"))
         if p.get("interior_temp_c") is not None:
@@ -411,6 +428,15 @@ def build_trip_item(data, t):
         start_temp = 0.0
     if end_temp is None:
         end_temp = start_temp
+
+    if ec_sum > 0.02:
+        consumed = round(ec_sum, 3)
+    elif trap_kwh > 0.02:
+        consumed = round(trap_kwh, 3)
+    else:
+        consumed = 0.0
+    recovered = round(regen_kwh, 3) if regen_kwh > 0.005 else 0.0
+    avg100 = round(consumed / dist * 100.0, 2) if dist > 0.001 else 0.0
 
     pts_count = _int(t.get("point_count"), len(pts))
     max_speed = _num(t.get("max_speed_kmh"))
@@ -433,9 +459,9 @@ def build_trip_item(data, t):
         "distance_km": dist,
         "driving_duration_ms": dur,
         "duration_ms": dur,
-        "recovered_energy_kwh": 0.0,
-        "recovered_kwh": 0.0,
-        "energy_summary_complete": bool(pts) and _int(t.get("ec_checked_count")) > 0,
+        "recovered_energy_kwh": recovered,
+        "recovered_kwh": recovered,
+        "energy_summary_complete": bool(pts),
         "energy_summary_version": 1,
         "energy_consumed_kwh": consumed,
         "consumed_kwh": consumed,
@@ -456,7 +482,8 @@ def build_trip_item(data, t):
         "cloud_status": "synced",
         "net_energy_kwh": consumed,
         "observed_energy_kwh": consumed,
-        "observed_discharged_energy_kwh": 0.0,
+        "observed_discharged_energy_kwh": consumed,
+        "driving_speed_avg": round(dist / (dur / 3600000.0), 2) if dur > 0 and dist > 0 else 0.0,
         "range_breakdown": build_range_breakdown(sr, er),
         "climate_summary": build_climate_summary(ac_ms, start_temp, end_temp),
         "vehicle_spec": build_vehicle_spec(),
@@ -471,7 +498,7 @@ def build_trip_item(data, t):
         "maxSpeed": _int(max_speed),
         "avgEnergyPer100Km": avg100,
         "energyConsumedKwh": consumed,
-        "recoveredEnergyKwh": 0.0,
+        "recoveredEnergyKwh": recovered,
         "startRangeKm": sr,
         "endRangeKm": er,
         "startCltcRangeKm": sr,
