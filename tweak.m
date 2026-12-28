@@ -727,24 +727,34 @@ static BOOL XLPromoText(NSString *t) {
     return NO;
 }
 
+static BOOL XLRectBad(CGRect r) {
+    return isnan(r.origin.x) || isinf(r.origin.x) || isnan(r.origin.y) || isinf(r.origin.y) ||
+           r.size.width <= 0.0 || r.size.height <= 0.0;
+}
+
 static void XLCoverFrameInWindow(UIWindow *w, CGRect screenFrame) {
-    if (!w || CGRectIsNull(screenFrame) || CGRectIsEmpty(screenFrame)) return;
+    if (!w || XLRectBad(screenFrame)) return;
     CGRect winFrame = [w convertRect:screenFrame fromCoordinateSpace:w.screen.coordinateSpace];
-    if (CGRectIsNull(winFrame) || CGRectIsEmpty(winFrame)) return;
+    if (XLRectBad(winFrame)) return;
     CGRect b = w.bounds;
     CGFloat area = winFrame.size.width * winFrame.size.height;
+    CGFloat midX = winFrame.origin.x + winFrame.size.width / 2.0;
+    CGFloat midY = winFrame.origin.y + winFrame.size.height / 2.0;
     // 避免误盖整屏容器
     if (area <= 4.0 || area > b.size.width * b.size.height * 0.55) return;
     for (UIView *sv in w.subviews) {
         if (sv.tag == XL_COVER_TAG_LIVE || sv.tag == XL_COVER_TAG_STALE) {
-            if (fabs(CGRectGetMidX(sv.frame) - CGRectGetMidX(winFrame)) < 6.0 &&
-                fabs(CGRectGetMidY(sv.frame) - CGRectGetMidY(winFrame)) < 6.0) {
+            CGFloat smx = sv.frame.origin.x + sv.frame.size.width / 2.0;
+            CGFloat smy = sv.frame.origin.y + sv.frame.size.height / 2.0;
+            if (fabs(smx - midX) < 6.0 && fabs(smy - midY) < 6.0) {
                 sv.tag = XL_COVER_TAG_LIVE;
                 return;
             }
         }
     }
-    UIView *cover = [[UIView alloc] initWithFrame:CGRectInset(winFrame, -2.0, -2.0)];
+    CGRect coverRect = CGRectMake(winFrame.origin.x - 2.0, winFrame.origin.y - 2.0,
+                                  winFrame.size.width + 4.0, winFrame.size.height + 4.0);
+    UIView *cover = [[UIView alloc] initWithFrame:coverRect];
     cover.tag = XL_COVER_TAG_LIVE;
     cover.backgroundColor = [UIColor systemBackgroundColor];
     cover.userInteractionEnabled = YES;
